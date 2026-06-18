@@ -10,7 +10,7 @@ metrics. No external infrastructure is required to run or test it.
 
 ```bash
 pnpm install      # or npm install
-pnpm dev          # ts-node-dev, http://localhost:3000
+pnpm dev          # ts-node-dev, http://localhost:4000
 ```
 
 ```bash
@@ -21,9 +21,12 @@ pnpm lint         # eslint, strict
 pnpm test         # vitest + supertest
 ```
 
-Configuration is environment driven with sane defaults (see `src/config.ts`):
-`PORT`, `CACHE_TTL_MS`, `CACHE_MAX_SIZE`, `DB_DELAY_MS`, `QUEUE_CONCURRENCY`,
-`RL_SUSTAINED_MAX`, `RL_BURST_MAX`, and the matching window sizes.
+Configuration is environment driven with sane defaults (see `src/config.ts` and
+`.env.example`): `PORT` (default `4000`), `CORS_ORIGIN` (default
+`http://localhost:5173`), `CACHE_TTL_MS`, `CACHE_MAX_SIZE`, `DB_DELAY_MS`,
+`QUEUE_CONCURRENCY`, `RL_SUSTAINED_MAX`, `RL_BURST_MAX`, and the matching window
+sizes. With no env set the server behaves exactly as this standalone spec
+requires.
 
 ## Endpoints
 
@@ -33,11 +36,16 @@ Configuration is environment driven with sane defaults (see `src/config.ts`):
 | POST   | `/users`        | Create a user (zod validated). Server assigns the id. 201.         |
 | DELETE | `/cache`        | Clear the entire cache. Returns the count removed.                 |
 | GET    | `/cache-status` | size, hits, misses, hit ratio, evictions, average response time.   |
+| GET    | `/venue`        | Venue JSON, served through the same LRU cache + rate limiter.       |
 | GET    | `/metrics`      | Prometheus exposition (prom-client).                               |
 | GET    | `/health`       | Liveness probe.                                                    |
 
-`/users` and `/cache` are rate limited. `/health`, `/metrics`, and
+`/users`, `/cache`, and `/venue` are rate limited. `/health`, `/metrics`, and
 `/cache-status` are not, so they stay reachable under load.
+
+`GET /venue` is an additive endpoint for the optional front-end integration (see
+[Front-end integration](#front-end-integration)); the core user/cache/rate-limit
+spec above is unchanged.
 
 ## Observing the caching effect
 
@@ -45,9 +53,9 @@ The simulated database has a fixed 200ms delay, so the cache effect is visible
 in latency:
 
 ```bash
-curl -s -w " [%{time_total}s]\n" http://localhost:3000/users/1   # cold ~0.200s
-curl -s -w " [%{time_total}s]\n" http://localhost:3000/users/1   # warm ~0.001s
-curl -s http://localhost:3000/cache-status                        # hits incremented
+curl -s -w " [%{time_total}s]\n" http://localhost:4000/users/1   # cold ~0.200s
+curl -s -w " [%{time_total}s]\n" http://localhost:4000/users/1   # warm ~0.001s
+curl -s http://localhost:4000/cache-status                        # hits incremented
 ```
 
 ## Driving the rate limit
@@ -57,7 +65,7 @@ the 10 second burst window trip the burst limit:
 
 ```bash
 for i in $(seq 1 6); do
-  curl -s -D - -o /dev/null -H 'x-api-key: demo' http://localhost:3000/users/1 \
+  curl -s -D - -o /dev/null -H 'x-api-key: demo' http://localhost:4000/users/1 \
     | grep -iE 'HTTP/|retry-after'
 done
 # request 6 -> HTTP/1.1 429 with "Retry-After: 10"
@@ -153,6 +161,32 @@ the module-level timing singleton do not leak across suites.
 - **404** unknown id, **400** non-numeric id and invalid POST body, **201** valid
   POST that is then a cache hit, **DELETE /cache** empties the cache.
 
+## Front-end integration
+
+`GET /venue` is an additive endpoint that lets the companion
+[seating-map](https://github.com/syedmustafan/seating-map) front-end consume its
+venue from this API instead of a static file, demonstrating the cache and rate
+limiter on a second resource. It is opt-in and changes nothing about the core
+spec:
+
+- The venue document is read from `data/venue.json` and served through its own
+  `LRUCache` instance (same generic class, same 60s TTL and sweeper as the user
+  cache), so the second request for `/venue` is a cache hit. Its stats are summed
+  into `/cache-status`; with no `/venue` traffic the numbers are identical to the
+  standalone spec.
+- `/venue` is mounted behind the **same** rate limiter as `/users`, so it returns
+  429 + `Retry-After` under burst exactly like the user endpoints.
+- CORS allows `http://localhost:5173` by default (`CORS_ORIGIN`, comma-separated;
+  `*` restores allow-all).
+
+Run it alongside the front-end:
+
+```bash
+PORT=4000 pnpm dev            # this API
+# then, in the seating-map repo:
+#   echo 'VITE_API_BASE_URL=http://localhost:4000' > .env.local && pnpm dev
+```
+
 ## Project structure
 
 ```
@@ -162,7 +196,9 @@ src/
   config.ts               TTL, capacity, rate-limit windows, db delay, concurrency
   cache/LRUCache.ts       generic typed LRU + TTL + sweeper + stats
   db/userStore.ts         mockUsers + simulated 200ms getUser + addUser
+  data/venue.json         venue document served by GET /venue (integration)
   services/userService.ts cache + single-flight + queue orchestration
+  services/venueService.ts venue cache (additive, for GET /venue)
   queue/AsyncQueue.ts     bounded-concurrency in-process queue
   middleware/rateLimit.ts dual-window limiter, per-client buckets, Retry-After
   middleware/timing.ts    response-time measure -> running avg + histogram
@@ -170,6 +206,7 @@ src/
   metrics/registry.ts     prom-client metrics
   routes/users.ts
   routes/cache.ts
+  routes/venue.ts         GET /venue (additive)
   errors.ts
   types.ts
 test/                     vitest + supertest
